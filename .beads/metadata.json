@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "tokenizer_pl_en_4b",
+  "project_id": "426d871c-3d16-438e-a592-e6d6bb4027c8"
+}
