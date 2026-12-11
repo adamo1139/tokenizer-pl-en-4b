@@ -31,18 +31,42 @@ def test_uniform_bpb_formula():
 
 
 def test_window_plan_scores_every_target_once():
-    for n_ids in (2, 5, 17, 33, 100, 257):
-        for ctx, stride in ((8, 4), (16, 16), (16, 1), (7, 3), (256, 128)):
-            plan = B.window_plan(n_ids, ctx, stride)
-            scored: list[int] = []
-            for start, end, first in plan:
-                assert end - start <= ctx + 1 and start < end
-                scored.extend(range(max(first, start + 1), end))
-                # kontekst celu poza pierwszym oknem: co najmniej ctx - stride tokenow
-                if start > 0:
-                    assert first - start >= ctx - stride
-            assert scored == list(range(1, n_ids)), (n_ids, ctx, stride)
-    assert B.window_plan(1, 8) == []
+    from itertools import accumulate
+
+    for widths in ([0], [0, 3], [0, 1, 4, 2, 1, 3, 2], [0] + [1, 2, 4, 3] * 50):
+        offsets = list(accumulate(widths, initial=0))[:-1]
+        for ctx, budget, stride in ((8, 4, 2), (3, 8, 8), (2, 16, 1), (64, 10, 5)):
+            scored = []
+            for start, end, first in B.window_plan(offsets, ctx, budget, stride):
+                assert start < first < end
+                assert end - start - 1 <= ctx
+                assert offsets[end - 1] - offsets[start] <= budget
+                scored.extend(range(first, end))
+            assert scored == list(range(1, len(widths)))
+    with pytest.raises(ValueError, match="token"):
+        list(B.window_plan([0, 0, 9], 10, 8))
+
+
+def test_prepare_byte_lengths_split_utf8(tmp_path):
+    import numpy as np
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from model_ab.prepare_tokens import prepare
+
+    vocab = {ch: i for i, ch in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    vocab["ab"] = len(vocab)
+    tk = Tokenizer(models.BPE(vocab, [("a", "b")]))
+    tk.add_special_tokens(["<|bos|>"])
+    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tk.decoder = decoders.ByteLevel()
+    path = tmp_path / "tk.json"
+    tk.save(str(path))
+    corpus = tmp_path / "corpus" / "eval"
+    corpus.mkdir(parents=True)
+    (corpus / "pl.jsonl").write_text(json.dumps({"id": "1", "text": "abą🙂"}))
+    prepared = tmp_path / "prepared"
+    prepare(str(path), corpus.parent, prepared)
+    ids = np.fromfile(prepared / "eval/pl.bin", dtype=np.uint32)
+    assert np.load(prepared / "token_bytes.npy")[ids].tolist() == [0, 2, 1, 1, 1, 1, 1, 1]
 
 
 def test_lr_schedule_shape_same_for_any_step_count():
@@ -148,10 +172,11 @@ def test_evaluate_matches_uniform(tmp_path):
     for i, n in enumerate((3, 12, 30)):  # dlugosci [BOS]+tokeny: krotki, dluzszy od ctx, znacznie dluzszy
         ids = np.array([0] + list(range(1, n)), dtype=np.uint32)
         flat.append(ids)
-        docs.append({"id": f"d{i}", "bytes": 10 * n, "n_ids": n})
+        docs.append({"id": f"d{i}", "bytes": 2 * (n - 1), "n_ids": n})
     np.concatenate(flat).tofile(tmp_path / "eval" / "pl.bin")
     (tmp_path / "eval" / "pl.docs.json").write_text(json.dumps(docs))
-    per_domain, per_doc = evaluate(m, tmp_path, ctx=8, device="cpu", stride=4)
+    np.save(tmp_path / "token_bytes.npy", np.array([0] + [2] * 63))
+    per_domain, per_doc = evaluate(m, tmp_path, ctx=8, device="cpu", ctx_bytes=8, stride_bytes=4)
     scored = sum(n - 1 for n in (3, 12, 30))  # kazdy token poza BOS, dokladnie raz
     assert per_domain["pl"]["tokens"] == scored
     assert per_domain["pl"]["bpb"] == pytest.approx(B.uniform_bpb(64, scored, sum(d["bytes"] for d in docs)), rel=1e-5)
@@ -170,13 +195,14 @@ def test_evaluate_matches_direct_loss_random_init(tmp_path):
     cfg = Config(vocab=50, d_model=16, n_layers=2, n_heads=2, d_ff=32, ctx=8)
     m = LM(cfg).float()
     rng = np.random.default_rng(1)
-    short = np.concatenate(([0], rng.integers(1, 50, 6))).astype(np.uint32)  # 7 id, miesci sie w jednym oknie
-    long_ = np.concatenate(([0], rng.integers(1, 50, 20))).astype(np.uint32)  # 21 id: okna 8+8+4 przy stride = ctx
+    short = np.concatenate(([0], rng.integers(1, 50, 4))).astype(np.uint32)
+    long_ = np.concatenate(([0], rng.integers(1, 50, 20))).astype(np.uint32)
     (tmp_path / "eval").mkdir()
     np.concatenate([short, long_]).tofile(tmp_path / "eval" / "en.bin")
-    docs = [{"id": "s", "bytes": 100, "n_ids": 7}, {"id": "l", "bytes": 300, "n_ids": 21}]
+    docs = [{"id": "s", "bytes": 8, "n_ids": 5}, {"id": "l", "bytes": 40, "n_ids": 21}]
     (tmp_path / "eval" / "en.docs.json").write_text(json.dumps(docs))
-    _, per_doc = evaluate(m, tmp_path, ctx=8, device="cpu", stride=8)
+    np.save(tmp_path / "token_bytes.npy", np.array([0] + [2] * 49))
+    _, per_doc = evaluate(m, tmp_path, ctx=8, device="cpu", ctx_bytes=8, stride_bytes=8)
     got = {d["id"]: d["bits"] * math.log(2) for d in per_doc}  # bity -> naty
 
     def direct(ids):
@@ -186,8 +212,8 @@ def test_evaluate_matches_direct_loss_random_init(tmp_path):
             return float(m.loss_sum(x, y))
 
     assert got["s"] == pytest.approx(direct(short), rel=1e-4)
-    # dlugi: okna [0:9], [8:17], [16:21] (stride = ctx = 8): kazdy cel oceniany raz, konteksty okien niezalezne
-    manual = direct(long_[0:9]) + direct(long_[8:17]) + direct(long_[16:21])
+    # BOS has zero bytes. Four 2-byte inputs fit in each subsequent window.
+    manual = sum(direct(long_[a:b]) for a, b in [(0, 6), (5, 10), (9, 14), (13, 18), (17, 21)])
     assert got["l"] == pytest.approx(manual, rel=1e-4)
 
 
@@ -373,3 +399,27 @@ def test_status_per_card_and_queue_projection(tmp_path, monkeypatch):
     # dwie karty pracuja rownolegle: ETA = najdluzszy przebieg, nie suma
     one_run_h = 360e6 / 100_000 / 3600
     assert st["eta_h"] < one_run_h and st["eta_h"] > 0.5 * one_run_h
+
+
+def test_exact_byte_batches_two_segmentations(tmp_path):
+    import numpy as np
+    from model_ab.byte_batches import ByteStream
+
+    # Virtual ByteLevel alphabet, two shards and repeated BOS document boundaries.
+    tokens = ["<bos>", "a", "b", "c", "abc", "ab"]
+    (tmp_path / "byte_vocab.json").write_text(json.dumps({
+        "tokens": tokens, "single": {ch: tokens.index(ch) for ch in "abc"}
+    }))
+    np.save(tmp_path / "token_bytes.npy", np.array([0, 1, 1, 1, 3, 2]))
+    train = tmp_path / "train"
+    train.mkdir()
+    raw = "abcabcabcab"
+    for first, second in [([0, 4, 0, 4], [0, 4, 5]), ([0, 5, 3, 0, 1, 2, 3], [0, 1, 2, 3, 1, 2])]:
+        for name, ids in zip(("s1", "s2"), (first, second)):
+            np.asarray(ids, dtype=np.uint32).tofile(train / f"{name}.bin")
+        meta = {"bos_id": 0, "shards": {"s1": {"bytes": 6}, "s2": {"bytes": 5}}}
+        stream = ByteStream(tmp_path, meta, ["s1", "s2"])
+        for lo in range(len(raw)):
+            for hi in range(lo + 1, len(raw) + 1):
+                ids = stream.read(lo, hi-lo)
+                assert "".join(tokens[t] for t in ids if t) == raw[lo:hi]

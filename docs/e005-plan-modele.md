@@ -62,14 +62,14 @@ brak biasow, **tied embeddings**, inicjalizacja N(0; 0,02), wyjscia warstw rezyd
 | razem 64k / 128k | **64,0 mln / 97,5 mln** |
 | udzial embeddingow w parametrach | 52% (64k) / 69% (128k) |
 
-Dobor: d=512, 8 warstw, 8 glow (wymiar glowy 64 jak dotad). Z d_ff=1408 (2,75 x d) wychodzi tylko 25,7 mln ciala, wiec d_ff=1792 (3,5 x d, jak w poprzedniej konfiguracji: ten sam stosunek MLP do uwagi), co daje 30,4 mln. **Kontekst zostaje 2048:** (i) dlugie dokumenty (kod, trajektorie agenta) sa wlasnie tym, gdzie roznica kompresji miedzy tokenizerami widoczna jest w oknie, a eval przesuwa okna po 2048 ze skokiem 1024 (przy 1024 poczatek kazdego okna mialby kontekst 512, co psuje ocene dluzszych dokumentow); (ii) uwaga to przy 2048 ok. 21% FLOPs (101 z 485 mln/token), wiec skrocenie do 1024 oszczedza tylko ok. 10% czasu; (iii) czulosc kontekstu w bajtach (sekcja 5) ma sens tylko przy oknie, ktore cos znaczy; (iv) `torch.compile` i eval sa juz pod 2048. Partia 131 072 tokenow/krok zostaje (64 sekwencje), czyli ok. 2,3-2,9 tys. krokow na przebieg.
+Dobor: d=512, 8 warstw, 8 glow (wymiar glowy 64 jak dotad). Z d_ff=1408 (2,75 x d) wychodzi tylko 25,7 mln ciala, wiec d_ff=1792 (3,5 x d, jak w poprzedniej konfiguracji: ten sam stosunek MLP do uwagi), co daje 30,4 mln. Kontekst treningowy wynosi 2048 tokenow. Eval ma osobny budzet bajtowy (sekcja 5).
 
-Optymalizator i harmonogram (identyczne): AdamW (beta 0,9 / 0,95, eps 1e-8), szczytowe LR 1e-3, rozgrzewka
-2% postepu, cosinus do 10% szczytu, weight decay 0,1 (macierze poza embeddingami), clip normy 1,0, bf16
-(autocast) na CUDA, partia 131 072 tokenow na krok (przy 1,5 GB tekstu ok. 2,3-2,9 tys. krokow, rozgrzewka 2% = ok. 50 krokow). **Harmonogram jest liczony od postepu przebiegu (krok /
-liczba krokow), nie od numeru kroku**, wiec ma ten sam ksztalt w bajtach mimo roznej liczby krokow.
-LR 1e-3 to wartosc zachowawcza, **niestrojona**. Pilot (sekcja 10) wybiera LR z {5e-4, 1e-3, 2e-3} **regula zapisana tu z gory**
-(najnizsza srednia wazona BPB na DWOCH tokenizerach, naszym i Ani, remis = 1e-3), wartosc trafia do `lr.txt` i do `results.json`; zamrazamy regule, nie wartosc.
+**Porownanie aciciapla 64k i 64k-ns.** Oba modele dostaja 4 000 000 bajtow tekstu na aktualizacje
+i stale LR 0,001 od pierwszego do ostatniego kroku. Muon aktualizuje macierze blokow uwagi i MLP (momentum 0,95, Nesterov,
+5 iteracji Newtona–Schulza, skalowanie `match_rms_adamw`, weight decay 0,1).
+Adam aktualizuje wspolne embeddingi/wejscie-wyjscie i wagi RMSNorm (bety 0,9 / 0,95,
+eps 1e-8, weight decay 0). Globalny clip normy wynosi 1,0. Skrypt
+`model_ab/train_aciciapla.sh` uruchamia modele kolejno na jednej karcie z ziarnem 1.
 
 ## 4. Dane: ten sam tekst, ten sam budzet bajtow, rozlaczne z tokenizerami
 
@@ -89,17 +89,13 @@ dowolny prefiks shardow ma te sama mieszanke.
 
 - Korpus budujemy raz (`build_corpus.py`), potem tokenizujemy kazdym tokenizerem (`prepare_tokens.py`).
   Tokenizer nie decyduje, ktore dokumenty trafiaja do treningu.
-- Kolejnosc shardow zalezy WYLACZNIE od ziarna (`bpb.shard_order`), nie od tokenizera. Kazdy przebieg zuzywa
-  wszystkie shardy (jedna epoka po calym zestawie), wiec bajty treningu sa identyczne u wszystkich tokenizerow
-  i u wszystkich ziaren (ziarno zmienia kolejnosc shardow i inicjalizacje, nie zbior tekstu).
-- Kontrole: `prepare_tokens` porownuje bajty (run_all.sh przerywa przy roznicy); kazdy `results.json` zapisuje
-  liste (shard, bajty) i jej sha256; `analyze.py` sprawdza rownosc listy miedzy tokenizerami dla kazdego ziarna
-  oraz rownosc bajtow evalu.
-- **Skutek uboczny, ktory jest czescia pomiaru:** rozne tokenizery maja rozna liczbe tokenow, wiec rozna
-  liczbe krokow (smoke: 210 vs 217; w pelnej skali przy 1,5 GB ok. 2 535 vs 2 916 krokow przy 131k tokenow/krok). Lepszy
-  kompresor robi mniej krokow gradientu na ten sam tekst i zuzywa mniej FLOPs. Raportujemy kroki i FLOPs per
-  tokenizer obok BPB. Alternatywa "te same kroki" (partia stala w bajtach) zmieniłaby pytanie na "jakosc przy
-  rownym koszcie krokow" i nie jest rejestrowana.
+- Ziarno wyznacza kolejnosc shardow. Krok o indeksie k pobiera bajty z przedzialu
+  [k × batch, (k + 1) × batch) tego samego tekstu. Oba modele pomijaja wspolna niepelna koncowke.
+- Granica batcha moze przeciac token BPE. Jego fragment kodujemy pojedynczymi tokenami
+  bajtowymi z tego samego slownika. BOS i padding zajmuja 0 bajtow i sa pomijane w lossie.
+  Gradient jest srednia po rzeczywistych celach batcha, rowniez przy akumulacji.
+- Z korpusu 10 000 020 698 B kazdy model wykorzystuje 2001 krokow po 4 000 000 B (8 004 000 000 B, cel 80 B na parametr).
+  `results.json` zapisuje wykorzystane bajty per shard, rozmiar batcha i liczbe krokow.
 
 ### 4.2 Rozlacznosc z danymi tokenizerow (trzy warstwy, `model_ab/disjoint.py`)
 
@@ -141,26 +137,23 @@ duzych domen, zeby potem wpasc). Wtedy: mniejszy budzet albo inna mieszanka (dec
 ### 4.3 Eval
 
 Odlozony tekst: ok. 3 MB na domene (5 domen, ok. 15 MB), po 600-1500 dokumentow. Dokument oceniany jest
-w calosci: `[BOS] + tokeny`, okna przesuwne po 2048 tokenow ze skokiem 1024 (kazdy token oceniany dokladnie raz,
-poza pierwszym oknem kontekst >= 1024 tokenow; `bpb.window_plan`, przetestowane). BOS (`<|bos|>`, ten sam
+w calosci: `[BOS] + tokeny`, okna przesuwne po maksymalnie 1024 bajty kontekstu (sekcja 5). BOS (`<|bos|>`, ten sam
 konwencjonalnie we wszystkich czterech tokenizerach) nie jest oceniany; pierwszy prawdziwy token jest oceniany
 z samym BOS jako kontekstem. Wynik per dokument (domena, id, bajty, bity, tokeny) trafia do `per_doc.jsonl`,
 co umozliwia sparowany bootstrap. Kontrole w `prepare_tokens`: `decode(encode(x)) == x` (wszystkie dokumenty evalu,
 co 50. treningowy), zaden dokument nie koduje sie do tokenu specjalnego (wstrzykniecie), id w slowniku.
 Tokenizery (v8, Ania, nasze) nie maja normalizera w pliku; korpus jest raz znormalizowany do NFC dla wszystkich.
 
-## 5. Kontekst: tokeny czy bajty
+## 5. Kontekst ewaluacji
 
-Dwie opcje: (a) rowna dlugosc kontekstu w TOKENACH, (b) rowna w BAJTACH. Przy (a) lepszy kompresor widzi w oknie wiecej
-tekstu (ok. +3% bajtow kontekstu miedzy v8 a naszym kandydatem, +15% miedzy kandydatem a wariantem bez superwordow),
-co ma pomagac BPB niezaleznie od "jakosci tokenow". Przy (b) trzeba zmieniac dlugosc sekwencji per tokenizer, co psuje
-statyczne ksztalty (`torch.compile`) i rowna liczbe tokenow w partii.
-
-**Propozycja: (a) jako glowny trening i ocena.** Uzasadnienie: tak dziala wdrozony model (kontekst jest limitem w tokenach,
-a przewaga kompresji jest jego realna zaleta), prostsze i stabilniejsze obliczeniowo. **Rejestrowana czulosc (tylko eval,
-bez dotreningu):** ten sam model oceniany z kontekstem rownym w bajtach (6144 B, `eval_bytes_ctx.py`: ctx w tokenach =
-6144 / sredni B/tok treningu). Jesli glowny i czulosciowy wynik daja ta sama kolejnosc, wniosek jest odporny; jesli sie
-roznia, roznica jest mierzalnym wkladem "wiekszego okna w bajtach" i opisujemy ja osobno.
+Eval poczatkowy, posredni i koncowy uzywaja `--eval-ctx-bytes` (domyslnie 1024 B)
+oraz `--eval-stride-bytes` (domyslnie polowa okna, 512 B). Budzet obejmuje bajty wejscia
+przed przewidywanym tokenem. BOS ma dlugosc 0 B. Granice okna przypadaja na granice
+tokenow. Gdy wczesniej wyczerpie sie pojemnosc modelu, okno jest krotsze.
+Kazdy token tekstu jest oceniany raz. Dlugosci bierzemy ze slownika ByteLevel,
+a ich sume sprawdzamy wzgledem rozmiaru dokumentu UTF-8. Dla starszych danych
+ponowne uruchomienie `model_ab.prepare_tokens` dodaje tabele `token_bytes.npy`.
+Zapisane wagi mozna ocenic poleceniem `model_ab.eval_bytes_ctx`.
 
 ## 6. Ziarna, statystyka, regula decyzji
 
@@ -250,7 +243,7 @@ Zasada: **jeden przebieg na karte**, kolejka zadan na N kartach (N z `nvidia-smi
 4. **Pilot LR** (tylko gdy tani: `E005_PILOT=auto` = od 3 kart; 6 zadan po 1/4 przebiegu w ceil(6/N) falach; przy 4 kartach ok. +0,4 h i ok. +$1): 2 tokenizery (nasz `ours-def64` i Ania) x LR {5e-4, 1e-3, 2e-3}, ziarno 0, 1/4 shardow (ok. 0,4 GB), poza macierza. Regula doboru w sekcji 3; `E005_PILOT=0` = stale 1e-3. Przy 1-2 kartach pilot jest pomijany (LR 1e-3).
 5. **Kolejka przebiegow** seed-major: ziarno 1 dla 4 tokenizerow, ziarno 2, ziarno 3, na koncu **128k x 3** (jesli straznik nie zrezygnuje); kazda wolna karta bierze nastepne zadanie (`mkdir` jako atomowa blokada). Wznawialne (`ckpt.pt` co 500 krokow, `DONE`).
    Przy 4 kartach: 3 fale po 4 przebiegi 64k + 128k na 3 kartach. Po ziarnie 1 jest juz pelny wynik sparowany dla kazdego kontrastu.
-6. **Analiza** (`analyze.py`), ewaluacja z kontekstem w bajtach rownolegle po kartach, paczka wynikow, odbior (pull po `RESULTS_ACK` albo push), zniszczenie instancji (decyzja koordynatora; samozniszczenie domyslnie WYLACZONE).
+6. **Analiza** (`analyze.py`), paczka wynikow, odbior (pull po `RESULTS_ACK` albo push), zniszczenie instancji (decyzja koordynatora; samozniszczenie domyslnie WYLACZONE).
 Tokenizery: `ours-def64` w paczce = **przepis `data1g64`** (domyslny przepis na 1 GB danych, przyjety regula E-004; nazwa `def64` zostaje w `analyze.py` dla zgodnosci), `ania-tok64k`, `slayer-v8`, `ours-nosuper64`
 (**= `nosuper1g64`, wytrenowany na tym samym 1 GB danych co kandydat**: `artifacts/e004/nosuper1g64/`, przepis jak `variants.sh` nosuper64 z wejsciem `train-2-1000-agent`; trener odtwarza stary `nosuper64` bit w bit (sha `83010fda...` z probki 300 MB), wiec ta sama wersja kodu; bramki twarde przechodza, uruchomione na NIEZACOMMITOWANYM kodzie `gates.py` z E-006),
 `ours-def128` = `def128_1g`. Paczka: `model_ab/pack_launch.sh` -> `artifacts/e005-launch/` (sha256 w `SHA256SUMS`).
@@ -359,3 +352,10 @@ log `artifacts/e005-run/watch.log`). Kody wyjscia watch (wszystkie != 0): 10 faz
 - Dodane: `status.py` (status.json + straznik kosztu z `SKIP_EXTRA`/`STOP`), obsluga `STOP` w `train.py`, `peek.sh`, `watch.sh`/`watch.py`, `pack_launch.sh`, `start_remote.sh`, testy atrap.
 - Samozniszczenie: bez zmian w mechanizmie, domyslnie wylaczone.
 - Wstrzymanie: start GPU wstrzymany decyzja Dario; ceny z sekcji 8 do ponownego sprawdzenia.
+
+### Rewizje tokenizera dla porownania aciciapla
+
+| Model Hugging Face | Rewizja | SHA-256 pliku tokenizer.json |
+|---|---|---|
+| DarioSL/aciciapla-pl-en-code-64k-ns | b71364dd207930edd0de535af8d24fb69a38df42 | 3b5d7e5df05af8d9552a8fc1c7df9bbc8e5b1e2e45e5061b1ef058b624db1cba |
+| DarioSL/aciciapla-pl-en-code-64k | be347256fe7a8025ee88d260deb05d1a42508233 | 2954d10e98de12b6ec3fc3de2e47448a5ca28229a5063c8bdc3f6e70a16b14bd |

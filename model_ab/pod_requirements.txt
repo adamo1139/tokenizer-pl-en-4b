@@ -4,3 +4,4 @@ numpy>=2.0
 pyarrow>=17
 huggingface_hub>=0.30
 vastai
+wandb>=0.22.2

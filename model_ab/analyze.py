@@ -32,8 +32,6 @@ def load(results: Path) -> dict[str, dict[int, dict]]:
             d = json.loads(line)
             docs[(d["domain"], d["id"])] = (d["bits"], d["bytes"])
         r["_docs"] = docs
-        cb = rj.parent / "eval_bytes_ctx.json"
-        r["_ctxbytes"] = json.loads(cb.read_text()) if cb.exists() else None
         out.setdefault(rj.parent.parent.name, {})[r["seed"]] = r
     return out
 
@@ -112,6 +110,11 @@ def main() -> None:
     runs = load(Path(a.results))
     if not runs:
         raise SystemExit("brak wynikow")
+    settings = {(r.get("eval_ctx_bytes"), r.get("eval_stride_bytes")) for rs in runs.values() for r in rs.values()}
+    if len(settings) != 1 or any(None in pair for pair in settings):
+        raise SystemExit("analiza wymaga wynikow z jednakowym oknem i krokiem w bajtach")
+    budget, stride = settings.pop()
+    print(f"Okno kontekstu {budget} B, krok {stride} B.")
     probs = check_equal_bytes(runs)
     print("## Rownosc bajtow:", "OK" if not probs else "NARUSZENIE")
     for p in probs:
@@ -136,17 +139,6 @@ def main() -> None:
                 print(f"- {x} vs {y}: {c['diff_bpb_a_minus_b']:+.4f} [{c['ci95'][0]:+.4f}; {c['ci95'][1]:+.4f}], "
                       f"({c['rel_pct']:+.2f}% [{c['rel_ci95_pct'][0]:+.2f}; {c['rel_ci95_pct'][1]:+.2f}]), "
                       f"ziarna {c['per_seed']} -> {c['verdict']}; {c['practical']}")
-    if all(r["_ctxbytes"] for rs in runs.values() for r in rs.values()):
-        print("\n## Czulosc: kontekst rowny w bajtach (eval_bytes_ctx.json), wazone BPB: glowny vs rowne bajty")
-        for t, rs in sorted(runs.items()):
-            m = np.mean([r["weighted_bpb_publiczne_rowne"] for r in rs.values()])
-            c = np.mean([r["_ctxbytes"]["weighted_bpb_publiczne_rowne"] for r in rs.values()])
-            print(f"- {t}: {m:.4f} -> {c:.4f} (ctx w tokenach {int(np.mean([r['_ctxbytes']['ctx_tokens'] for r in rs.values()]))})")
-        order_main = sorted(runs, key=lambda t: np.mean([r["weighted_bpb_publiczne_rowne"] for r in runs[t].values()]))
-        order_ctx = sorted(runs, key=lambda t: np.mean([r["_ctxbytes"]["weighted_bpb_publiczne_rowne"] for r in runs[t].values()]))
-        print("kolejnosc glowna:", order_main, "| rowne bajty:", order_ctx, "| zgodna:", order_main == order_ctx)
-    else:
-        print("\n(czulosc kontekstu w bajtach: brak eval_bytes_ctx.json - jeszcze nie wykonana)")
     if a.out_json:
         Path(a.out_json).write_text(json.dumps({"equal_bytes_problems": probs, "contrasts": results}, indent=1))
 

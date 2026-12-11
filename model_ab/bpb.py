@@ -7,6 +7,7 @@ Definicja: BPB = suma po tokenach z (-log2 p) / liczba BAJTOW tekstu zrodlowego
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import math
 import random
 from collections.abc import Sequence
@@ -30,31 +31,36 @@ def uniform_bpb(vocab_size: int, n_scored_tokens: int, n_bytes: int) -> float:
     return n_scored_tokens * math.log2(vocab_size) / n_bytes
 
 
-def window_plan(n_ids: int, ctx: int, stride: int | None = None) -> list[tuple[int, int, int]]:
-    """Okna przesuwne do oceny jednego dokumentu.
+DEFAULT_CTX_BYTES = 1024
 
-    `n_ids` = dlugosc ciagu [BOS] + tokeny dokumentu. Cele to pozycje 1..n_ids-1 (BOS nie jest
-    oceniany; pierwszy prawdziwy token jest oceniany z samym BOS jako kontekstem).
-    Zwraca liste (start, end, first_scored): okno ids[start:end] (end - start <= ctx + 1),
-    model dostaje ids[start:end-1] i przewiduje ids[start+1:end]; oceniamy cele o indeksach
-    bezwzglednych >= first_scored. Kazdy cel 1..n_ids-1 jest oceniony DOKLADNIE raz, a kazdy cel
-    poza pierwszym oknem ma co najmniej ctx - stride tokenow kontekstu.
+
+def window_plan(offsets: Sequence[int], ctx: int, ctx_bytes: int, stride_bytes: int | None = None):
+    """offsets[i] is the byte position before ID i, including a zero-width BOS.
+    Yield (start, end, first_target). Inputs are IDs [start, end-1).
+    The final target is outside the input byte budget.
     """
-    if n_ids < 2:
-        return []
-    stride = stride or max(1, ctx // 2)
-    if not 1 <= stride <= ctx:
-        raise ValueError("stride poza [1, ctx]")
-    plan: list[tuple[int, int, int]] = []
-    scored_upto = 1  # cele < scored_upto juz ocenione
-    start = 0
-    while scored_upto < n_ids:
-        end = min(start + ctx + 1, n_ids)
-        plan.append((start, end, scored_upto))
-        scored_upto = end
-        start = end - ctx + stride - 1  # nowe okno zaczyna sie tak, by miec ctx - stride kontekstu
-        start = min(max(start, 0), end - 1)
-    return plan
+    stride = max(1, ctx_bytes // 2) if stride_bytes is None else stride_bytes
+    if ctx < 1 or not 1 <= stride <= ctx_bytes:
+        raise ValueError("ctx musi byc dodatni, stride_bytes w [1, ctx_bytes]")
+    start, first = 0, 1
+    while first < len(offsets):
+        # The last target's offset is the end of its full input context.
+        stop = min(start + ctx + 1, len(offsets))
+        end = bisect_right(offsets, int(offsets[start]) + ctx_bytes, first, stop)
+        if end == first:
+            raise ValueError("pojedynczy token kontekstu przekracza ctx_bytes")
+        yield start, end, first
+        if end == len(offsets):
+            break
+        # Advance in bytes, rounding up to a token boundary. When RoPE is
+        # the limiting factor retain half its capacity for overlapping input.
+        next_start = bisect_left(offsets, int(offsets[start]) + stride, start + 1, end)
+        if end == start + ctx + 1:
+            next_start = min(next_start, start + max(1, ctx // 2))
+        # Make room for the first unscored target even across a long BPE token.
+        required = bisect_left(offsets, int(offsets[end]) - ctx_bytes, start + 1, end)
+        start = min(end - 1, max(next_start, required))
+        first = end
 
 
 def lr_at(progress: float, peak: float, warmup_frac: float = 0.02, final_frac: float = 0.1) -> float:

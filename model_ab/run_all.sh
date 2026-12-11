@@ -86,7 +86,7 @@ data_phase() {
   say "tokenizacja (rownolegle po tokenizerach, kontrola decode(encode(x))==x co 50. dokument)"
   local pids=() prc=0 pid
   for t in $TOKENIZERS $EXTRA; do
-    [ -f "$ROOT/tok/$t/meta.json" ] && continue
+    [ -f "$ROOT/tok/$t/meta.json" ] && [ -f "$ROOT/tok/$t/token_bytes.npy" ] && [ -f "$ROOT/tok/$t/byte_vocab.json" ] && continue
     ( python -m model_ab.prepare_tokens --tokenizer "$BUNDLE/tokenizers/$t.json" --corpus "$ROOT/corpus" --out "$ROOT/tok/$t" 2>&1 | tee -a "$ROOT/logs/prep-$t.log" ) &
     pids+=($!)
   done
@@ -184,11 +184,6 @@ PY
 # --- 3. analiza i paczka --------------------------------------------------------------------------
 pack_phase() {
   setphase pack "analiza i paczka"
-  # czulosc: ewaluacja z kontekstem rownym w bajtach (rejestrowana, tylko eval; wymaga final.pt)
-  local i=0; for t in $TOKENIZERS $EXTRA; do for s in $SEEDS; do
-    ( CUDA_VISIBLE_DEVICES=$((i % NGPU)) python -m model_ab.eval_bytes_ctx --run "$ROOT/runs/$t/s$s" --prepared "$ROOT/tok/$t" --ctx-bytes 6144 2>&1 | tee -a "$LOG" || true ) &
-    i=$((i + 1)); [ $((i % NGPU)) -eq 0 ] && wait
-  done; done; wait
   python -m model_ab.analyze --results "$ROOT/runs" --out-json "$ROOT/results/analyze.json" | tee "$ROOT/results/analyze.md"
   ( cd "$ROOT" && tar czf results/e005-wyniki.tgz --exclude='*.pt' --exclude='ckpt*' runs logs results/analyze.* corpus/manifest.json tok/*/meta.json )
   ( cd "$ROOT/results" && sha256sum e005-wyniki.tgz > e005-wyniki.tgz.sha256 )

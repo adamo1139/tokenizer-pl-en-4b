@@ -1,3 +1,5 @@
+Wyniki historyczne E-005. Główny pomiar używał okien tokenowych. W sekcji czułości 6144 B przeliczono na tokeny według średniej treningowej. Obecny eval wyznacza granice okien z rzeczywistych bajtów UTF-8.
+
 ## Rownosc bajtow: OK
 
 ## BPB per domena (srednia po ziarnach +- rozstep), wazone `publiczne-rowne`, agent osobno
