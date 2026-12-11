@@ -1,99 +1,64 @@
-# tokenizer-pl-en-4b
+# Tokenizery dla polsko-angielskiego modelu językowego
 
-**In English.** A small, public research repo that asks one question: for a Polish-English
-model of about 4.2B parameters, is a 100k or 128k BPE vocabulary (same training recipe) worth
-the extra embedding cost compared with 64k? It measures compression on Polish, English, code
-and agent-style text, the NFC/NFD penalty, unused tokens, reversibility and special-token
-injection. Documentation is in Polish; code identifiers are in English.
+Jak wybór tokenizera wpływa na koszt treningu i jakość przewidywania tekstu po polsku, po angielsku oraz w kodzie? Projekt bada tokenizery dla planowanego modelu o około 4,2 mld parametrów. W eksperymencie Dinkelwaffeln wytrenowaliśmy dwa mniejsze modele o identycznej architekturze, żeby porównać BPE i SuperBPE przy słowniku 65 536 tokenów.
 
-## Cel
+## Dinkelwaffeln — wyniki
 
-Przygotowanie propozycji tokenizera dla modelu polsko-angielskiego o wielkosci okolo 4,2 mld
-parametrow (spotkanie 08.12.2026, spolecznosc Fabryka AI). Tokenizer to "slownik" zamieniajacy
-tekst na liczby, ktore czyta model. Zly slownik oznacza, ze ten sam tekst zajmuje wiecej
-miejsca i uczenie jest drozsze.
+**Po przeczytaniu tego samego tekstu BPE osiągnął niższą stratę we wszystkich pięciu domenach.** Przy zbliżonym koszcie obliczeń średnie wyniki były bardzo bliskie. BPE uzyskał 1,2988 bitu na bajt, SuperBPE 1,2998. Największą różnicę w tym porównaniu widać w kodzie, gdzie SuperBPE uzyskał o 2,06% niższą stratę. Każdy model trenowaliśmy raz, z ziarnem 1.
 
-## Teza
+| Walidacyjne BPB ↓ | BPE · krok 601 | SuperBPE · krok 601 | SuperBPE · krok 667 |
+|---|---:|---:|---:|
+| **Średnia PL, EN, kod, matematyka** | **1,2988** | **1,3311** | **1,2998** |
+| Polski | 1,3841 | 1,4151 | 1,3875 |
+| Angielski | 1,4211 | 1,4518 | 1,4323 |
+| Kod | 1,0163 | 1,0433 | 0,9954 |
+| Matematyka | 1,3735 | 1,4143 | 1,3842 |
+| Tekst agentowy (osobno) | 0,6522 | 0,6769 | 0,6524 |
 
-> Czy przejscie z slownika 64k na 100k lub 128k, **przy tym samym przepisie** (ten sam trening
-> BPE, ten sam pretokenizer, te same dane), daje na polskim, angielskim, kodzie i tekstach
-> agentowych zysk wart kosztu embeddingow?
+**Porównanie przy równych danych** obejmuje pierwsze dwie kolumny. Po 601 aktualizacjach oba modele przetworzyły te same 2 404 000 000 bajtów w tej samej kolejności.
 
-Wiekszy slownik oznacza krotsze ciagi tokenow (zysk), ale tez wieksza macierz embeddingow
-(koszt: slownik x wymiar modelu). Kompresja sama nie przesadza o jakosci modelu, wiec ten
-projekt mierzy BILANS i jasno mowi, czego jeszcze nie wie.
+**Porównanie przy zbliżonym budżecie FLOP** obejmuje pierwszą i ostatnią kolumnę. SuperBPE potrzebował 667 aktualizacji i 2 668 000 000 bajtów, żeby osiągnąć zbliżoną liczbę pozycji tokenowych przetworzonych przez model. Po dopełnieniu sekwencji BPE przetworzył 615 729 152 pozycje, a SuperBPE 615 714 816. Oszacowanie obejmuje propagację w przód i wstecz. [Metoda obliczeń](docs/e005-plan-modele.md)
 
-## Struktura repo
+## Modele do pobrania
 
-```
-README.md               ten plik
-PROGI.md                progi decyzyjne, zamrazane PRZED pomiarem
-pyproject.toml          konfiguracja projektu (uv)
-src/tokenizer_lab/
-  train.py              trening byte-level BPE (HF tokenizers)
-  evaluate.py           pomiary: bajty/token, kara NFD, nieuzyte tokeny, wstrzykniecie...
-  superbpe.py           trening dwuetapowy (baza BPE + superwordy), rodzina zagniezdzona 64k -> 128k
-  gates.py              bramki techniczne: odwracalnosc, nieosiagalne tokeny, wstrzykniecie, NFD...
-configs/special_tokens.json   propozycja 256 tokenow specjalnych (do decyzji zespolu)
-lekcje/                 skrypty do nauki (BPE od zera, NFC vs NFD) + tekst przykladowy
-docs/DZIENNIK.md        dziennik eksperymentow
-docs/lekcje/            opisy lekcji
-data/                   tylko manifest (bez danych w gicie), zob. data/README.md
-tests/                  testy pytest
-artifacts/              wyniki lokalne (ignorowane przez git)
+| Model lub punkt kontrolny | Tokenizer źródłowy | Zastosowanie w porównaniu |
+|---|---|---|
+| [Dinkelwaffeln BPE, krok 601](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64k-bpe) | [BPE 64k-ns](https://huggingface.co/DarioSL/aciciapla-pl-en-code-64k-ns) | Wspólny punkt odniesienia |
+| [Dinkelwaffeln SuperBPE, krok 601](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe/tree/main/snapshots/step-601) | [SuperBPE 64k](https://huggingface.co/DarioSL/aciciapla-pl-en-code-64k) | Równe dane |
+| [Dinkelwaffeln SuperBPE, krok 667](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe) | [SuperBPE 64k](https://huggingface.co/DarioSL/aciciapla-pl-en-code-64k) | Zbliżony koszt obliczeń |
+
+Modele i tokenizery można wczytać przez bibliotekę Transformers. Poniższy przykład pobiera SuperBPE po 601 krokach. Aby wczytać końcowy model z kroku 667, pomiń argument `subfolder` w obu wywołaniach.
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+repo = "RockTheBoat/dinkelwaffeln-1-64-superbpe"
+tokenizer = AutoTokenizer.from_pretrained(repo, subfolder="snapshots/step-601")
+model = AutoModelForCausalLM.from_pretrained(repo, subfolder="snapshots/step-601")
 ```
 
-## Jak uruchomic
+## Trening i pomiar
 
-Potrzebne: [uv](https://docs.astral.sh/uv/) i Python 3.11 lub nowszy.
+Każdy model ma 8 warstw, 8 głów uwagi, 30 024 192 parametry poza embeddingami i 63 578 624 łącznie. Kontekst treningowy ma 2048 tokenów. Jedna aktualizacja obejmuje 4 000 000 bajtów tekstu źródłowego. Muon aktualizuje macierze bloków, a Adam wspólną macierz embeddingów oraz wagi normalizacji. Tempo uczenia wynosi 0,001 przez cały trening. [Konfiguracja treningu](model_ab/train_aciciapla.sh)
+
+Na walidacji kontekst ma do 1024 **bajtów**, a krok przesuwania okna wynosi 512 bajtów. Granice okna są dopasowane do granic tokenów. Każdy token dokumentu jest oceniany raz. BPB domeny to łączna strata w bitach podzielona przez liczbę bajtów tekstu. Polski, angielski, kod i matematyka mają po 25% wagi w średniej. Wynik dla tekstów agentowych podajemy osobno. [Kod ewaluacji](model_ab/evaluate.py)
+
+Do uruchomienia treningu potrzebne są GPU z CUDA, PyTorch z obsługą Muon, W&B, korpus i oba pliki tokenizerów. Zmienna `root` w skrypcie wskazuje katalog zawierający `corpus/` oraz `tokenizers/`. Skrypt sprawdza sumy kontrolne tokenizerów, przygotowuje dane i uruchamia modele kolejno.
 
 ```bash
-uv sync                      # instaluje zaleznosci
-uv sync --extra data         # dodatkowo biblioteka datasets (pobieranie korpusow)
-uv run pytest -q             # testy
-
-# Lekcja 1 (ok. 30 minut)
-uv run python lekcje/01_bpe_od_zera.py
-uv run python lekcje/01_nfc_nfd.py
-
-# Trening malego tokenizera na tekscie przykladowym
-uv run python -m tokenizer_lab.train \
-    --input lekcje/tekst_przykladowy.txt \
-    --vocab-size 400 --pretokenizer llama3 --output artifacts/maly-400
-
-# Tokenizer z superwordami (SuperBPE) i bramki techniczne
-uv run tokenizer-train-super --input "data/raw/train/*.txt" --base-vocab 49152 --total-vocab 65536 \
-    --scope line --nfd-frac 0.2 --output artifacts/super-64k
-uv run tokenizer-train-super --input "data/raw/train/*.txt" --total-vocab 131072 \
-    --nest-from artifacts/super-64k --nfd-frac 0.2 --output artifacts/super-128k
-uv run tokenizer-gates artifacts/super-64k/tokenizer.json --json-out artifacts/super-64k/gates.json
-# dane z domena agentowa (probka 1-3, osobny katalog i klucz manifestu)
-uv run --extra data tokenizer-fetch-data --train-sample-id 1 --train-mb 20 --with-agent
-
-# Pomiary (ten sam plik jako zestaw testowy - tylko demonstracja!)
-uv run python -m tokenizer_lab.evaluate \
-    --tokenizer artifacts/maly-400/tokenizer.json \
-    --test pl=lekcje/tekst_przykladowy.txt \
-    --d-model 3072 --json-out artifacts/maly-400/wyniki.json
+bash model_ab/train_aciciapla.sh
 ```
 
-W prawdziwym badaniu `--input` to korpus z manifestu, a `--test` to osobne zestawy testowe.
+## Pozostałe badania i narzędzia
 
-## Zasady badania
+Projekt obejmuje również pomiary kompresji dla różnych rozmiarów słownika, odwracalności kodowania, obsługi znaków Unicode i tokenów specjalnych. Wcześniejsze eksperymenty wraz z kryteriami oceny są opisane w dokumentacji. [Dziennik eksperymentów](docs/DZIENNIK.md) · [Wyniki porównania rodziny tokenizerów](docs/wyniki/e006-final.md) · [Progi decyzyjne](PROGI.md) · [Źródła danych](data/README.md)
 
-1. **Kazdy eksperyment = konfiguracja, wynik, ograniczenia, wniosek.** Zapisane w
-   `docs/DZIENNIK.md`. Wynik bez ograniczen nie jest wynikiem.
-2. **Dane tylko przez manifest** (`repo_id`, `revision`, `sha256` plikow). Zadnych danych w gicie;
-   ktokolwiek moze odtworzyc dokladnie ten sam korpus. Szczegoly: `data/README.md`.
-3. **Zestawy testowe (np. FLORES) sa wylaczone z danych treningowych tokenizera.** Inaczej
-   mierzylibysmy to, co tokenizer juz widzial.
-4. **Progi zapisane przed pomiarem.** `PROGI.md` zamrazamy (commit) zanim uruchomimy pierwszy
-   pomiar. Progow nie przesuwamy po zobaczeniu wynikow; jesli sie myli, piszemy nowa wersje
-   i zaznaczamy to w dzienniku.
-5. **Bez normalizacji w tokenizerze** - zapewnia odwracalnosc `decode(encode(x)) == x`.
-   Normalizacja (np. do NFC) jest osobnym, jawnym krokiem przygotowania danych.
-6. **Wnioski tylko tyle, na ile pozwala pomiar.** Dobra kompresja nie dowodzi lepszego modelu.
+Narzędzia do badania tokenizerów wymagają Pythona 3.11 lub nowszego. Aby uruchomić testy i przykład treningu małego tokenizera, wykonaj poniższe polecenia z katalogu repozytorium.
 
-## Status
+```bash
+uv sync
+uv run pytest -q
+uv run tokenizer-train --input lekcje/tekst_przykladowy.txt --vocab-size 400 --pretokenizer llama3 --output artifacts/maly-400
+```
 
-Szkielet. Pierwsze wyniki beda w `docs/DZIENNIK.md`. Licencja: MIT (zob. `LICENSE`).
+Kod projektu jest dostępny na licencji MIT. [Treść licencji](LICENSE)

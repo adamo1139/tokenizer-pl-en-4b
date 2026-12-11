@@ -64,7 +64,7 @@ brak biasow, **tied embeddings**, inicjalizacja N(0; 0,02), wyjscia warstw rezyd
 
 Dobor: d=512, 8 warstw, 8 glow (wymiar glowy 64 jak dotad). Z d_ff=1408 (2,75 x d) wychodzi tylko 25,7 mln ciala, wiec d_ff=1792 (3,5 x d, jak w poprzedniej konfiguracji: ten sam stosunek MLP do uwagi), co daje 30,4 mln. Kontekst treningowy wynosi 2048 tokenow. Eval ma osobny budzet bajtowy (sekcja 5).
 
-**Porownanie aciciapla 64k i 64k-ns.** Oba modele dostaja 4 000 000 bajtow tekstu na aktualizacje
+**Porownanie aciciapla 64k i 64k-ns.** Model ma 30 024 192 parametry poza embeddingami i 63 578 624 lacznie (d=512, 8 warstw, 8 glow, d_ff=1760). Oba modele dostaja 4 000 000 bajtow tekstu na aktualizacje
 i stale LR 0,001 od pierwszego do ostatniego kroku. Muon aktualizuje macierze blokow uwagi i MLP (momentum 0,95, Nesterov,
 5 iteracji Newtona–Schulza, skalowanie `match_rms_adamw`, weight decay 0,1).
 Adam aktualizuje wspolne embeddingi/wejscie-wyjscie i wagi RMSNorm (bety 0,9 / 0,95,
@@ -94,7 +94,7 @@ dowolny prefiks shardow ma te sama mieszanke.
 - Granica batcha moze przeciac token BPE. Jego fragment kodujemy pojedynczymi tokenami
   bajtowymi z tego samego slownika. BOS i padding zajmuja 0 bajtow i sa pomijane w lossie.
   Gradient jest srednia po rzeczywistych celach batcha, rowniez przy akumulacji.
-- Z korpusu 10 000 020 698 B kazdy model wykorzystuje 2001 krokow po 4 000 000 B (8 004 000 000 B, cel 80 B na parametr).
+- Z korpusu 10 000 020 698 B BPE wykorzystuje 601 krokow po 4 000 000 B (2 404 000 000 B). SuperBPE wykorzystuje 667 takich krokow (2 668 000 000 B). Dla ziarna 1 zliczenie pozycji po dopelnieniu kazdego batcha do sekwencji 2048 daje odpowiednio 615 729 152 i 615 714 816 pozycji. To najblizszy pelny krok przy rownym koszcie forward/backward modelu; estymata pomija koszt aktualizacji optymalizatora i evalu.
   `results.json` zapisuje wykorzystane bajty per shard, rozmiar batcha i liczbe krokow.
 
 ### 4.2 Rozlacznosc z danymi tokenizerow (trzy warstwy, `model_ab/disjoint.py`)

@@ -1,0 +1,15 @@
+{
+  "steps": 667,
+  "bytes_consumed": 2668000000,
+  "bytes_consumed_sha256": "2c5ad6a864725f9fa22a9476481b6a2658d42f956710b5418fdd9226992f299e",
+  "eval_ctx_bytes": 1024,
+  "eval_stride_bytes": 512,
+  "per_domain_bpb": {
+    "agent": 0.6524137880140292,
+    "code": 0.9954032683870452,
+    "en": 1.4323123655319185,
+    "math": 1.3841548975606892,
+    "pl": 1.3874625312227775
+  },
+  "weighted_bpb_publiczne_rowne": 1.2998332656756078
+}

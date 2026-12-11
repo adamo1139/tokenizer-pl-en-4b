@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dwa treningi na tym samym prefiksie bajtowym korpusu 10 GB.
+# Jednakowy batch bajtowy, budzet obliczen dopasowany do 601 krokow BPE.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=/media/adamo/usemka/maked/tokenizer_research/aciciapla-10gb
@@ -52,9 +52,13 @@ PYTHON
 
 for variant in "${variants[@]}"; do
   name="${model_names[$variant]}"
+  budget_args=(--max-steps 601)
+  if [[ "$variant" == 64k ]]; then
+    budget_args=(--max-steps 667 --extend-checkpoint --snapshot-step 601)
+  fi
   python -m model_ab.train --prepared "$root/prepared/$variant" \
-    --name "$name" --wandb-name "$name" --seed 1 --out "$root/runs-100m-muon-4mb/$name/s1" \
-    --d-model 640 --n-layers 13 --n-heads 10 --d-ff 1472 --ctx 2048 \
-    --optimizer muon --device cuda --micro-bs 3 --bytes-per-step 4000000 --max-steps 2001 --log-every 10 --lr 0.001 \
-    --wandb-project "${WANDB_PROJECT:-aciciapla-100m}" --eval-ctx-bytes 1024 --eval-stride-bytes 512 --keep-weights
+    --name "$name" --wandb-name "$name" --seed 1 --out "$root/runs-30m-body-muon-4mb/$name/s1" \
+    --d-model 512 --n-layers 8 --n-heads 8 --d-ff 1760 --ctx 2048 \
+    --optimizer muon --device cuda --micro-bs 3 --bytes-per-step 4000000 "${budget_args[@]}" --ckpt-every 100 --log-every 10 --lr 0.001 \
+    --wandb-project "${WANDB_PROJECT:-aciciapla-30m-body}" --eval-ctx-bytes 1024 --eval-stride-bytes 512 --keep-weights
 done

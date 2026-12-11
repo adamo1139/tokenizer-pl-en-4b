@@ -59,6 +59,18 @@ def build_optimizers(model, kind, lr, weight_decay, device):
     return {"adamw": torch.optim.AdamW(groups, **adam_kwargs)}
 
 
+def consumed_shards(meta, order, byte_budget):
+    consumed = []
+    remaining = byte_budget
+    for shard in order:
+        used = min(remaining, meta["shards"][shard]["bytes"])
+        consumed.append({"shard": shard, "bytes": used})
+        remaining -= used
+        if not remaining:
+            break
+    return consumed
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--prepared", required=True, help="katalog z prepare_tokens.py dla tego tokenizera")
@@ -72,6 +84,8 @@ def main() -> None:
     ap.add_argument("--d-ff", type=int, default=1792)
     ap.add_argument("--ctx", type=int, default=2048)
     ap.add_argument("--bytes-per-step", type=int, default=524288)
+    ap.add_argument("--extend-checkpoint", action="store_true", help="pozwol wydluzyc identyczny plan ze stalym LR")
+    ap.add_argument("--snapshot-step", type=int, help="zachowaj wagi i wynik pelnego evalu po tylu aktualizacjach")
     ap.add_argument("--max-steps", type=int, help="limit pelnych krokow bajtowych")
     ap.add_argument("--micro-bs", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -110,16 +124,11 @@ def main() -> None:
         steps = a.max_steps
     if steps == 0:
         ap.error("za malo danych na jeden batch")
+    if a.snapshot_step is not None and not 0 < a.snapshot_step < steps:
+        ap.error("snapshot-step musi wskazywac krok posredni")
     bytes_consumed = steps * batch_bytes
     micro = a.micro_bs
-    consumed = []
-    remaining = bytes_consumed
-    for shard in order:
-        used = min(remaining, meta["shards"][shard]["bytes"])
-        consumed.append({"shard": shard, "bytes": used})
-        remaining -= used
-        if not remaining:
-            break
+    consumed = consumed_shards(meta, order, bytes_consumed)
     plan_sha = hashlib.sha256(json.dumps(consumed).encode()).hexdigest()
     run_config = {"optimizer": a.optimizer, "bytes_per_step": batch_bytes, "steps": steps, "lr": a.lr, "seed": a.seed,
                   "bytes_consumed_sha256": plan_sha, "tokenizer_sha256": meta["tokenizer_sha256"]}
@@ -150,7 +159,13 @@ def main() -> None:
     ck = out / "ckpt.pt"
     if ck.exists():
         st = torch.load(ck, map_location=device)
-        if {"optimizer": "adamw", **st["run_config"]} != run_config:
+        previous = {"optimizer": "adamw", **st["run_config"]}
+        expected = run_config
+        if a.extend_checkpoint and previous["steps"] < steps:
+            prefix = consumed_shards(meta, order, previous["steps"] * batch_bytes)
+            expected = {**run_config, "steps": previous["steps"],
+                        "bytes_consumed_sha256": hashlib.sha256(json.dumps(prefix).encode()).hexdigest()}
+        if previous != expected:
             raise ValueError("checkpoint ma inny plan treningowy")
         states = st["optimizers"] if "optimizers" in st else {"adamw": st["opt"]}
         for name, opt in optimizers.items():
@@ -180,6 +195,9 @@ def main() -> None:
             config={**vars(a), **run_config, **cfg.as_dict(), "n_params_total": n_total,
                     "lr_schedule": "constant", "git": git_sha()},
         )
+        if wandb_state and a.extend_checkpoint:
+            run.config.update({"steps": steps, "max_steps": steps, "bytes_consumed_sha256": plan_sha},
+                              allow_val_change=True)
         wandb_state = {"id": run.id, "project": a.wandb_project, "entity": run.entity}
         run.define_metric("train/*", step_metric="optimizer_step")
         run.define_metric("eval/*", step_metric="optimizer_step")
@@ -220,6 +238,14 @@ def main() -> None:
     eval_config = {"eval_ctx_bytes": a.eval_ctx_bytes, "eval_stride_bytes": stride}
     mid_steps = {int(steps * (k + 1) / (a.eval_points + 1)) for k in range(a.eval_points)}
     evals = []
+    if step0:
+        previous_evals = {}
+        with open(out / "train_log.jsonl") as history:
+            for line in history:
+                ev = json.loads(line).get("eval")
+                if ev and ev["step"] <= step0:
+                    previous_evals[ev["step"]] = {**ev, "progress": ev["step"] / steps}
+        evals = [previous_evals[k] for k in sorted(previous_evals)]
     if step0 == 0:
         pd, _ = evaluate(model, prepared, a.ctx, device, amp, stride, a.eval_bytes_mid, ctx_bytes=a.eval_ctx_bytes)
         evals.append({"step": 0, "progress": 0.0, **eval_config, **summarize(pd)}); emit({"eval": evals[-1]})
@@ -239,6 +265,31 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, request_stop)
     for step in range(step0, steps):
+        if step == a.snapshot_step:
+            snapshot_start = time.time()
+            snapshot = out / "snapshots" / f"step-{step}"
+            snapshot.mkdir(parents=True, exist_ok=True)
+            snapshot_bytes = step * batch_bytes
+            prefix = consumed_shards(meta, order, snapshot_bytes)
+            torch.save({"model": model.state_dict(), "config": cfg.as_dict(), "step": step},
+                       snapshot / "final.tmp")
+            os.replace(snapshot / "final.tmp", snapshot / "final.pt")
+            pd, docs = evaluate(model, prepared, a.ctx, device, amp, stride,
+                                a.eval_bytes_final or None, ctx_bytes=a.eval_ctx_bytes)
+            summary = {**eval_config, **summarize(pd)}
+            with (snapshot / "per_doc.jsonl").open("w") as f:
+                for doc in docs:
+                    f.write(json.dumps(doc) + "\n")
+            result = {"name": a.name, "seed": a.seed, "steps": step, "bytes_consumed": snapshot_bytes,
+                      "bytes_consumed_sha256": hashlib.sha256(json.dumps(prefix).encode()).hexdigest(),
+                      "eval_per_domain": pd, **summary}
+            (snapshot / "results.tmp").write_text(json.dumps(result, indent=1))
+            os.replace(snapshot / "results.tmp", snapshot / "results.json")
+            ev = {"step": step, "progress": step / steps, **summary}
+            evals = [e for e in evals if e["step"] != step]
+            evals.append(ev)
+            emit({"eval": ev})
+            t_last += time.time() - snapshot_start
         if interrupted or (stop_file and step % 5 == 0 and os.path.exists(stop_file)):  # straznik kosztu/koordynator: zapisz stan i wyjdz
             save_checkpoint(step)
             emit({"stopped": {"step": step, "reason": "SIGINT" if interrupted else "STOP file"}})
@@ -285,7 +336,7 @@ def main() -> None:
                   "elapsed_s": round(now - t0, 1)})
             t_last = now
             interval_tokens = 0
-        if (step + 1) in mid_steps:
+        if (step + 1) in mid_steps and step + 1 != a.snapshot_step:
             eval_start = time.time()
             pd, _ = evaluate(model, prepared, a.ctx, device, amp, stride, a.eval_bytes_mid, ctx_bytes=a.eval_ctx_bytes)
             evals.append({"step": step + 1, "progress": (step + 1) / steps, **eval_config, **summarize(pd)}); emit({"eval": evals[-1]})
