@@ -19,6 +19,18 @@ Jak wybór tokenizera wpływa na koszt treningu i jakość przewidywania tekstu 
 
 **Porównanie przy zbliżonym budżecie FLOP** obejmuje pierwszą i ostatnią kolumnę. SuperBPE potrzebował 667 aktualizacji i 2 668 000 000 bajtów, żeby osiągnąć zbliżoną liczbę pozycji tokenowych przetworzonych przez model. Po dopełnieniu sekwencji BPE przetworzył 615 729 152 pozycje, a SuperBPE 615 714 816. Oszacowanie obejmuje propagację w przód i wstecz. [Metoda obliczeń](docs/e005-plan-modele.md)
 
+### Przebieg treningu
+
+Oba wykresy pokazują stratę na batchach treningowych. Każdy krok odpowiada 4 mln bajtów. Punkty na końcach linii oznaczają ostatnią aktualizację każdego modelu.
+
+![Treningowa strata BPE i SuperBPE w bitach na bajt w kolejnych krokach optymalizatora.](docs/wyniki/dinkelwaffeln/bpb.png)
+
+Strata na bajt ma wspólną jednostkę dla obu modeli. Przy odczycie drugiego wykresu warto uwzględnić, że token BPE i token SuperBPE mogą reprezentować różną liczbę bajtów.
+
+![Treningowa strata BPE i SuperBPE w natach na token w kolejnych krokach optymalizatora.](docs/wyniki/dinkelwaffeln/strata-token.png)
+
+Dane źródłowe z W&B można pobrać w formacie CSV. [Bity na bajt](docs/wyniki/dinkelwaffeln/bpb.csv) · [Naty na token](docs/wyniki/dinkelwaffeln/strata-token.csv)
+
 ## Modele do pobrania
 
 | Model lub punkt kontrolny | Tokenizer źródłowy | Zastosowanie w porównaniu |
