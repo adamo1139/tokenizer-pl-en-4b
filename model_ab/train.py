@@ -19,6 +19,7 @@ import torch
 from .bpb import DEFAULT_CTX_BYTES, shard_order
 from .budget import ModelShape
 from .byte_batches import ByteStream
+from .token_plan import TokenStream
 from .evaluate import dense_bf16_peak, evaluate, summarize
 from .model import LM, Config
 
@@ -71,6 +72,18 @@ def consumed_shards(meta, order, byte_budget):
     return consumed
 
 
+def decay_lr(step, peak):
+    """Learning rate for update 1..200 of the continuation."""
+    if not 1 <= step <= 200:
+        raise ValueError("krok harmonogramu poza zakresem 1..200")
+    if step <= 30:
+        return peak * step / 30
+    if step <= 60:
+        return peak
+    floor = peak / 20
+    return floor + (peak - floor) * (1 - math.sqrt((step - 60) / 140))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--prepared", required=True, help="katalog z prepare_tokens.py dla tego tokenizera")
@@ -84,6 +97,9 @@ def main() -> None:
     ap.add_argument("--d-ff", type=int, default=1792)
     ap.add_argument("--ctx", type=int, default=2048)
     ap.add_argument("--bytes-per-step", type=int, default=524288)
+    ap.add_argument("--token-plan", help="plan batchy dopasowanych do referencyjnego BPE")
+    ap.add_argument("--decay-from", help="katalog ukończonego przebiegu bazowego")
+    ap.add_argument("--keep-optimizer", action="store_true", help="zachowaj końcowy checkpoint ze stanem optymalizatorów")
     ap.add_argument("--extend-checkpoint", action="store_true", help="pozwol wydluzyc identyczny plan ze stalym LR")
     ap.add_argument("--snapshot-step", type=int, help="zachowaj wagi i wynik pelnego evalu po tylu aktualizacjach")
     ap.add_argument("--max-steps", type=int, help="limit pelnych krokow bajtowych")
@@ -117,21 +133,72 @@ def main() -> None:
     batch_bytes = a.bytes_per_step
     if batch_bytes < 1 or a.micro_bs < 1 or a.ctx < 1:
         ap.error("bytes-per-step, micro-bs i ctx musza byc dodatnie")
-    steps = int(stream.ends[-1]) // batch_bytes
-    if a.max_steps is not None:
-        if not 1 <= a.max_steps <= steps:
-            ap.error(f"max-steps musi byc w zakresie 1..{steps}")
-        steps = a.max_steps
+    parent = None
+    start_bytes = 0
+    start_step = 0
+    if a.decay_from:
+        source = Path(a.decay_from)
+        if source.resolve() == out.resolve() or not (source / "DONE").is_file():
+            ap.error("decay wymaga ukończonego przebiegu i osobnego katalogu wyjściowego")
+        if a.max_steps != 200 or a.extend_checkpoint:
+            ap.error("decay wymaga --max-steps 200")
+        parent = json.loads((source / "results.json").read_text())
+        if (parent["seed"], parent["tokenizer_sha256"], bool(parent.get("token_plan_sha256"))) != (
+                a.seed, meta["tokenizer_sha256"], bool(a.token_plan)):
+            ap.error("niezgodny seed, tokenizer lub tryb batchy")
+        if parent["args"]["bytes_per_step"] != batch_bytes:
+            ap.error("niezgodny batch referencyjny")
+        start_bytes = parent["bytes_consumed"]
+        start_step = parent["steps"]
+        if consumed_shards(meta, order, start_bytes) != parent["consumed"]:
+            ap.error("niezgodny prefiks korpusu")
+    batches = None
+    if a.token_plan:
+        plan = json.loads(Path(a.token_plan).read_text())
+        if a.extend_checkpoint or (plan["ctx"], plan["seed"], plan["tokenizer_sha256"]) != (a.ctx, a.seed, meta["tokenizer_sha256"]):
+            ap.error("plan tokenowy niezgodny z konfiguracją")
+        batches = plan["batches"]
+        if parent:
+            prefix = {**plan, "batches": batches[:start_step]}
+            digest = hashlib.sha256(json.dumps(prefix, sort_keys=True).encode()).hexdigest()
+            if digest != parent["token_plan_sha256"]:
+                ap.error("rozszerzony plan zmienia przebieg bazowy")
+        steps = len(batches) - start_step
+        if a.max_steps is not None and steps != a.max_steps:
+            ap.error("liczba batchy w planie różni się od liczby kroków")
+        token_stream = TokenStream(prepared, meta, order)
+        token_offsets = np.cumsum([0] + [r["tokens"] for r in batches]).tolist()
+        bytes_at = np.cumsum([0] + [r["bytes"] for r in batches]).tolist()
+        if token_offsets[-1] > token_stream.ends[-1] or bytes_at[-1] > stream.ends[-1]:
+            ap.error("plan przekracza rozmiar korpusu")
+        batches = batches[start_step:]
+        token_offsets = token_offsets[start_step:]
+        bytes_at = bytes_at[start_step:]
+        if bytes_at[0] != start_bytes:
+            ap.error("niezgodna pozycja początkowa w korpusie")
+    else:
+        steps = (int(stream.ends[-1]) - start_bytes) // batch_bytes
+        if a.max_steps is not None:
+            if not 1 <= a.max_steps <= steps:
+                ap.error(f"max-steps musi byc w zakresie 1..{steps}")
+            steps = a.max_steps
+        bytes_at = range(start_bytes, start_bytes + (steps + 1) * batch_bytes, batch_bytes)
     if steps == 0:
         ap.error("za malo danych na jeden batch")
     if a.snapshot_step is not None and not 0 < a.snapshot_step < steps:
         ap.error("snapshot-step musi wskazywac krok posredni")
-    bytes_consumed = steps * batch_bytes
+    bytes_consumed = bytes_at[steps]
     micro = a.micro_bs
     consumed = consumed_shards(meta, order, bytes_consumed)
     plan_sha = hashlib.sha256(json.dumps(consumed).encode()).hexdigest()
     run_config = {"optimizer": a.optimizer, "bytes_per_step": batch_bytes, "steps": steps, "lr": a.lr, "seed": a.seed,
                   "bytes_consumed_sha256": plan_sha, "tokenizer_sha256": meta["tokenizer_sha256"]}
+    schedule = "warmup30-hold30-decay140-1sqrt" if parent else "constant"
+    if parent:
+        run_config.update(parent_run=parent["name"], parent_step=start_step, lr_schedule=schedule,
+                          stage_bytes=bytes_consumed - start_bytes)
+    if batches:
+        run_config.update(bytes_per_step=None, token_plan_sha256=hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest())
     if (out / "DONE").exists():
         old = json.loads((out / "results.json").read_text())
         recorded = {"optimizer": "adamw", **old, "lr": old["args"]["lr"]}
@@ -145,6 +212,13 @@ def main() -> None:
     np.random.seed(a.seed)
     cfg = Config(vocab=meta["vocab"], d_model=a.d_model, n_layers=a.n_layers, n_heads=a.n_heads, d_ff=a.d_ff, ctx=a.ctx)
     model = LM(cfg).to(device)
+    if parent:
+        if parent["config"] != cfg.as_dict():
+            ap.error("niezgodna architektura")
+        if not (out / "ckpt.pt").exists():
+            weights = torch.load(source / "final.pt", map_location="cpu", weights_only=True)
+            model.load_state_dict(weights["model"])
+            del weights
     n_body, n_total = model.n_params()
     optimizers = build_optimizers(model, a.optimizer, a.lr, a.weight_decay, device)
     loss_fn = torch.compile(model.loss_sum) if (a.compile and device == "cuda") else model.loss_sum
@@ -193,7 +267,7 @@ def main() -> None:
             entity=wandb_state.get("entity") if wandb_state else None,
             resume="must" if wandb_state else None,
             config={**vars(a), **run_config, **cfg.as_dict(), "n_params_total": n_total,
-                    "lr_schedule": "constant", "git": git_sha()},
+                    "lr_schedule": schedule, "git": git_sha()},
         )
         if wandb_state and a.extend_checkpoint:
             run.config.update({"steps": steps, "max_steps": steps, "bytes_consumed_sha256": plan_sha},
@@ -230,7 +304,7 @@ def main() -> None:
             return
         # A recovered checkpoint can precede metrics already synced to W&B.
         if run is not None and history_step >= run.step:
-            run.log({"optimizer_step": step, "bytes_seen": step * batch_bytes, **metrics}, step=history_step)
+            run.log({"optimizer_step": step, "bytes_seen": bytes_at[step], **metrics}, step=history_step)
 
     processed_tokens = 0
     interval_tokens = 0
@@ -251,7 +325,7 @@ def main() -> None:
         evals.append({"step": 0, "progress": 0.0, **eval_config, **summarize(pd)}); emit({"eval": evals[-1]})
 
     emit({"start": {"name": a.name, "seed": a.seed, "steps": steps, "bytes_consumed": bytes_consumed,
-                    "n_params_body": n_body, "n_params_total": n_total, "device": device, "bytes_per_step": batch_bytes,
+                    "n_params_body": n_body, "n_params_total": n_total, "device": device, "bytes_per_step": run_config["bytes_per_step"],
                     "unused_bytes": int(stream.ends[-1]) - bytes_consumed, "shards": len(order),
                     "gpu": os.environ.get("CUDA_VISIBLE_DEVICES", ""), "micro_bs": micro}})
     t0 = time.time(); t_last = t0
@@ -269,7 +343,7 @@ def main() -> None:
             snapshot_start = time.time()
             snapshot = out / "snapshots" / f"step-{step}"
             snapshot.mkdir(parents=True, exist_ok=True)
-            snapshot_bytes = step * batch_bytes
+            snapshot_bytes = bytes_at[step]
             prefix = consumed_shards(meta, order, snapshot_bytes)
             torch.save({"model": model.state_dict(), "config": cfg.as_dict(), "step": step},
                        snapshot / "final.tmp")
@@ -297,14 +371,37 @@ def main() -> None:
             if run is not None:
                 run.finish(exit_code=3)
             raise SystemExit(3)
+        lr = a.lr
+        if parent:
+            lr = decay_lr(step + 1, a.lr)
+            for opt in optimizers.values():
+                for group in opt.param_groups:
+                    group["lr"] = lr
         progress = step / steps
-        ids = stream.read(step * batch_bytes, batch_bytes)
+        batch_bytes = bytes_at[step + 1] - bytes_at[step]
+        if batches:
+            row = batches[step]
+            ids = token_stream.read(token_offsets[step], row["tokens"])
+            if int(token_stream.width[ids].sum()) != batch_bytes:
+                raise ValueError(f"bajty niezgodne z planem w kroku {step + 1}")
+        else:
+            ids = stream.read(bytes_at[step], batch_bytes)
         target_count = int(np.count_nonzero(ids != meta["bos_id"]))
         inputs = np.empty_like(ids)
         inputs[0] = meta["bos_id"]
         inputs[1:] = ids[:-1]
         ids[ids == meta["bos_id"]] = -100
         pad = -len(ids) % a.ctx
+        if batches:
+            if target_count != row["targets"] or row["positions"] % a.ctx or row["positions"] < target_count:
+                raise ValueError(f"niezgodny budżet tokenowy w kroku {step + 1}")
+            # BOS targets carry no loss. Keep their input at the next real target.
+            excess = len(ids) - row["positions"]
+            if excess > 0:
+                keep = np.ones(len(ids), dtype=bool)
+                keep[np.flatnonzero(ids == -100)[:excess]] = False
+                inputs, ids = inputs[keep], ids[keep]
+            pad = row["positions"] - len(ids)
         x_all = torch.from_numpy(np.pad(inputs, (0, pad))).view(-1, a.ctx).to(device)
         y_all = torch.from_numpy(np.pad(ids, (0, pad), constant_values=-100)).view(-1, a.ctx).to(device)
         processed_tokens += target_count
@@ -332,7 +429,7 @@ def main() -> None:
             loss_sum = loss_acc.item()
             loss = loss_sum / target_count
             emit({"step": step, "progress": round(progress, 4), "loss_nats_tok": loss, "train_bpb_est": loss_sum / math.log(2) / batch_bytes,
-                  "lr": a.lr, "batch_bytes": batch_bytes, "grad_norm": float(gn), "tok_s": tok_s, **perf,
+                  "lr": lr, "batch_bytes": batch_bytes, "target_tokens": target_count, "padded_positions": x_all.numel(), "grad_norm": float(gn), "tok_s": tok_s, **perf,
                   "elapsed_s": round(now - t0, 1)})
             t_last = now
             interval_tokens = 0
@@ -356,10 +453,10 @@ def main() -> None:
         "name": a.name, "seed": a.seed, "tokenizer_sha256": meta["tokenizer_sha256"], "vocab": meta["vocab"],
         "config": cfg.as_dict(), "n_params_body": n_body, "n_params_total": n_total,
         "args": vars(a), "device": device, "torch": torch.__version__, "python": platform.python_version(),
-        "git": git_sha(), "steps": steps, "bytes_per_step": batch_bytes,
+        "git": git_sha(), **run_config,
         "unused_bytes": int(stream.ends[-1]) - bytes_consumed, "bytes_consumed": bytes_consumed,
         "bytes_consumed_sha256": plan_sha,
-        "optimizer": a.optimizer, "consumed": consumed, "lr_schedule": "constant",
+        "optimizer": a.optimizer, "consumed": consumed, "lr_schedule": schedule,
         "train_seconds": train_seconds, "tokens_per_second": processed_tokens / max(1e-9, train_seconds),
         "eval_curve": evals, "eval_per_domain": pd, **summ,
     }
@@ -369,7 +466,9 @@ def main() -> None:
     if run is not None:
         run.finish()
     log.close()
-    if ck.exists():
+    if a.keep_optimizer:
+        save_checkpoint(steps)
+    elif ck.exists():
         ck.unlink()
     (out / "DONE").write_text("ok\n")
     print(json.dumps({"name": a.name, "seed": a.seed, "steps": steps, **summ}))

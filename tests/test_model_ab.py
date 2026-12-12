@@ -423,3 +423,46 @@ def test_exact_byte_batches_two_segmentations(tmp_path):
             for hi in range(lo + 1, len(raw) + 1):
                 ids = stream.read(lo, hi-lo)
                 assert "".join(tokens[t] for t in ids if t) == raw[lo:hi]
+
+
+def test_token_matched_decay_continues_from_parent(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    import numpy as np
+    from model_ab import train
+    from model_ab.token_plan import build_plan
+
+    prepared = tmp_path / "prepared"
+    (prepared / "train").mkdir(parents=True)
+    (prepared / "eval").mkdir()
+    tokens = np.array([0] + [1, 2] * 405, dtype=np.uint32)
+    tokens.tofile(prepared / "train/s.bin")
+    tokens[:5].tofile(prepared / "eval/pl.bin")
+    (prepared / "eval/pl.docs.json").write_text(json.dumps([{"id": "p", "n_ids": 5, "bytes": 4}]))
+    np.save(prepared / "token_bytes.npy", np.array([0, 1, 1]))
+    (prepared / "byte_vocab.json").write_text(json.dumps({"tokens": ["", "a", "b"], "single": {"a": 1, "b": 2}}))
+    meta = {"bos_id": 0, "vocab": 3, "tokenizer_sha256": "test",
+            "shards": {"s": {"tokens": len(tokens), "bytes": len(tokens) - 1}}}
+    (prepared / "meta.json").write_text(json.dumps(meta))
+    plan = build_plan(prepared, prepared, 1, 201, 4, 4)
+    base = tmp_path / "base"
+    stage = tmp_path / "decay"
+    for out, steps in [(base, 1), (stage, 200)]:
+        path = tmp_path / f"{steps}.json"
+        path.write_text(json.dumps({**plan, "batches": plan["batches"][:1] if out == base else plan["batches"]}))
+        args = ["train", "--out", str(out), "--name", "tiny", "--seed", "1", "--prepared", str(prepared),
+                "--max-steps", str(steps), "--token-plan", str(path), "--bytes-per-step", "4", "--device", "cpu",
+                "--ctx", "4", "--d-model", "4", "--d-ff", "8", "--n-heads", "1", "--n-layers", "1",
+                "--eval-points", "0", "--log-every", "1", "--keep-weights"]
+        if out == stage:
+            args += ["--decay-from", str(base)]
+        monkeypatch.setattr(sys, "argv", args)
+        train.main()
+    r = json.loads((stage / "results.json").read_text())
+    assert (r["bytes_consumed"], r["stage_bytes"], r["parent_step"]) == (804, 800, 1)
+    logs = [json.loads(line) for line in (stage / "train_log.jsonl").read_text().splitlines()]
+    rates = [row["lr"] for row in logs if "loss_nats_tok" in row]
+    assert len(rates) == 200
+    assert rates[0] == pytest.approx(.001 / 30)
+    assert rates[29:60] == [.001] * 31
+    assert rates[60] == pytest.approx(.00005 + .00095 * (1 - math.sqrt(1 / 140)))
+    assert rates[-1] == pytest.approx(.00005)
