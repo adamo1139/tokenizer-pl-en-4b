@@ -1,0 +1,19 @@
+{
+  "stage_bytes": 800000000,
+  "bytes_consumed": 3468000000,
+  "bytes_consumed_sha256": "3e94bb3d39f546460aa1b6455cdf63ddf4b22f504ea42323d7e480ad4520ad37",
+  "eval_ctx_bytes": 1024,
+  "eval_stride_bytes": 512,
+  "per_domain_bpb": {
+    "agent": 0.6067990230998367,
+    "code": 0.9123735040181951,
+    "en": 1.3744427536667154,
+    "math": 1.3151996343045986,
+    "pl": 1.3217721394664785
+  },
+  "weighted_bpb_publiczne_rowne": 1.230947007863997,
+  "lr_schedule": "warmup30-hold30-decay140-1sqrt",
+  "parent_step": 667,
+  "stage_steps": 200,
+  "total_steps": 867
+}

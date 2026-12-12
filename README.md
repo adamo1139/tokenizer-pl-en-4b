@@ -2,7 +2,19 @@
 
 Jak wybór tokenizera wpływa na koszt treningu i jakość przewidywania tekstu po polsku, po angielsku oraz w kodzie? Projekt bada tokenizery dla planowanego modelu o około 4,2 mld parametrów. W eksperymencie Dinkelwaffeln wytrenowaliśmy dwa mniejsze modele o identycznej architekturze, żeby porównać BPE i SuperBPE przy słowniku 65 536 tokenów.
 
-## Dinkelwaffeln — wyniki
+## Dinkelwaffeln — wyniki po obniżeniu tempa uczenia
+
+Po 200 dodatkowych aktualizacjach BPE osiągnął najniższe BPB we wszystkich pięciu domenach. Przy jednakowym budżecie tokenowym i 801 aktualizacjach obu modeli średnie BPB wyniosło 1,2222 dla BPE i 1,2392 dla SuperBPE. Każdy wariant trenowaliśmy raz.
+
+| Model na Hugging Face | Kroki łącznie | Średnie BPB przed ↓ | Średnie BPB po ↓ | Kod po ↓ |
+|---|---:|---:|---:|---:|
+| [BPE](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64k-bpe-decay) | 801 | 1,2988 | 1,2222 | 0,9099 |
+| [SuperBPE, batch bajtowy](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe-decay) | 867 | 1,2998 | 1,2309 | 0,9124 |
+| [SuperBPE, batch tokenowy](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe-tokenmatch-decay) | 801 | 1,3128 | 1,2392 | 0,9233 |
+
+Wszystkie trzy modele kontynuowały trening na kolejnych danych ze świeżymi optymalizatorami. Tempo uczenia rosło liniowo przez 30 kroków do 0,001, przez 30 kroków było stałe, po czym malało przez 140 kroków według funkcji `1 − √p` do 0,00005. Warianty z batchem 4 mln bajtów przeczytały dodatkowo po 800 mln bajtów. Wariant z batchem dopasowanym do liczby tokenów BPE przeczytał 889 822 682 bajty. [Skrypt treningowy](model_ab/train_decay.sh)
+
+## Dinkelwaffeln — wyniki przed obniżeniem tempa uczenia
 
 **Po przeczytaniu tego samego tekstu BPE osiągnął niższą stratę we wszystkich pięciu domenach.** Przy zbliżonym koszcie obliczeń średnie wyniki były bardzo bliskie. BPE uzyskał 1,2988 bitu na bajt, SuperBPE 1,2998. Największą różnicę w tym porównaniu widać w kodzie, gdzie SuperBPE uzyskał o 2,06% niższą stratę. Każdy model trenowaliśmy raz, z ziarnem 1.
 
@@ -51,7 +63,7 @@ model = AutoModelForCausalLM.from_pretrained(repo, subfolder="snapshots/step-601
 
 ## Trening i pomiar
 
-Każdy model ma 8 warstw, 8 głów uwagi, 30 024 192 parametry poza embeddingami i 63 578 624 łącznie. Kontekst treningowy ma 2048 tokenów. Jedna aktualizacja obejmuje 4 000 000 bajtów tekstu źródłowego. Muon aktualizuje macierze bloków, a Adam wspólną macierz embeddingów oraz wagi normalizacji. Tempo uczenia wynosi 0,001 przez cały trening. [Konfiguracja treningu](model_ab/train_aciciapla.sh)
+Każdy model ma 8 warstw, 8 głów uwagi, 30 024 192 parametry poza embeddingami i 63 578 624 łącznie. Kontekst treningowy ma 2048 tokenów. W wariantach z batchem bajtowym jedna aktualizacja obejmuje 4 000 000 bajtów tekstu źródłowego. Muon aktualizuje macierze bloków, a Adam wspólną macierz embeddingów oraz wagi normalizacji. W pierwszym etapie tempo uczenia wynosiło 0,001. [Konfiguracja treningu](model_ab/train_aciciapla.sh)
 
 Na walidacji kontekst ma do 1024 **bajtów**, a krok przesuwania okna wynosi 512 bajtów. Granice okna są dopasowane do granic tokenów. Każdy token dokumentu jest oceniany raz. BPB domeny to łączna strata w bitach podzielona przez liczbę bajtów tekstu. Polski, angielski, kod i matematyka mają po 25% wagi w średniej. Wynik dla tekstów agentowych podajemy osobno. [Kod ewaluacji](model_ab/evaluate.py)
 
