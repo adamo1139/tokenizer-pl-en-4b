@@ -6,11 +6,19 @@ Jak wybór tokenizera wpływa na koszt treningu i jakość przewidywania tekstu 
 
 Po 200 dodatkowych aktualizacjach BPE osiągnął najniższe BPB we wszystkich pięciu domenach. Przy jednakowym budżecie tokenowym i 801 aktualizacjach obu modeli średnie BPB wyniosło 1,2222 dla BPE i 1,2392 dla SuperBPE. Każdy wariant trenowaliśmy raz.
 
-| Model na Hugging Face | Kroki łącznie | Średnie BPB przed ↓ | Średnie BPB po ↓ | Kod po ↓ |
-|---|---:|---:|---:|---:|
-| [BPE](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64k-bpe-decay) | 801 | 1,2988 | 1,2222 | 0,9099 |
-| [SuperBPE, batch bajtowy](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe-decay) | 867 | 1,2998 | 1,2309 | 0,9124 |
-| [SuperBPE, batch tokenowy](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe-tokenmatch-decay) | 801 | 1,3128 | 1,2392 | 0,9233 |
+| Model na Hugging Face | Kroki łącznie | Średnie BPB przed ↓ | Średnie BPB po ↓ |
+|---|---:|---:|---:|
+| [BPE](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64k-bpe-decay) | 801 | 1,2988 | 1,2222 |
+| [SuperBPE, batch bajtowy](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe-decay) | 867 | 1,2998 | 1,2309 |
+| [SuperBPE, batch tokenowy](https://huggingface.co/RockTheBoat/dinkelwaffeln-1-64-superbpe-tokenmatch-decay) | 801 | 1,3128 | 1,2392 |
+
+| Walidacyjne BPB po obniżeniu tempa uczenia ↓ | BPE · krok 801 | SuperBPE, batch bajtowy · krok 867 | SuperBPE, batch tokenowy · krok 801 |
+|---|---:|---:|---:|
+| Polski | 1,3142 | 1,3218 | 1,3273 |
+| Angielski | 1,3619 | 1,3744 | 1,3820 |
+| Kod | 0,9099 | 0,9124 | 0,9233 |
+| Matematyka | 1,3027 | 1,3152 | 1,3243 |
+| Tekst agentowy (poza średnią) | 0,5970 | 0,6068 | 0,6151 |
 
 Wszystkie trzy modele kontynuowały trening na kolejnych danych ze świeżymi optymalizatorami. Tempo uczenia rosło liniowo przez 30 kroków do 0,001, przez 30 kroków było stałe, po czym malało przez 140 kroków według funkcji `1 − √p` do 0,00005. Warianty z batchem 4 mln bajtów przeczytały dodatkowo po 800 mln bajtów. Wariant z batchem dopasowanym do liczby tokenów BPE przeczytał 889 822 682 bajty. [Skrypt treningowy](model_ab/train_decay.sh)
 
